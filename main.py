@@ -371,6 +371,13 @@ class Solver:
         if BOTTOM in context and goal != BOTTOM:
             return self.builder.add(goal, "X", [str(context[BOTTOM])], indent)
 
+        if goal.op == "eq" and goal.terms[0] == goal.terms[1]:
+            return self.builder.add(goal, "=I", indent=indent)
+
+        excluded_counterexample = self.try_from_not_exists_negation(goal, context, indent)
+        if excluded_counterexample is not None:
+            return excluded_counterexample
+
         if goal.op == "not" and goal.args[0].op == "forall":
             strategies = (self.try_intro, self.try_elim)
         elif goal.op in {"atom", "pred", "not", "bottom"}:
@@ -400,6 +407,9 @@ class Solver:
             return self.builder.add(goal, "/\\I", [str(left), str(right)], indent)
 
         if goal.op == "imp":
+            special = self.try_forall_neg_imp_to_forall_or(goal, context, indent)
+            if special is not None:
+                return special
             start = self.builder.add(goal.args[0], "AS", indent=indent + 1)
             sub_context = dict(context)
             sub_context[goal.args[0]] = start
@@ -443,6 +453,9 @@ class Solver:
 
         if goal.op == "exists":
             special = self.try_at_least_one_plus_unique_to_exactly_one(goal, context, indent)
+            if special is not None:
+                return special
+            special = self.try_total_relation_no_outgoing_to_incoming_exists(goal, context, indent)
             if special is not None:
                 return special
             special = self.try_unique_biconditional_to_conjunction(goal, context, indent)
@@ -540,6 +553,62 @@ class Solver:
         exact_body = self.builder.add(goal_body, "/\\I", [str(witness_start), str(forall_done)], indent + 1)
         exists_goal = self.builder.add(goal, "∃I", [str(exact_body)], indent + 1)
         return self.builder.add(goal, "∃E", [str(existence_ref), f"{witness_start}-{exists_goal}"], indent)
+
+    def try_total_relation_no_outgoing_to_incoming_exists(
+        self,
+        goal: Formula,
+        context: dict[Formula, int],
+        indent: int,
+    ) -> int | None:
+        if goal.args[0].op != "pred" or len(goal.args[0].terms) != 2:
+            return None
+
+        relation = goal.args[0].name
+        target = goal.args[0].terms[1]
+        witness = fresh_constant(list(context) + [goal])
+        goal_instance = substitute(goal.args[0], goal.var, witness)
+        if goal_instance != Pred(relation, [witness, target]):
+            return None
+
+        for total_formula, total_line in list(context.items()):
+            if total_formula.op != "forall":
+                continue
+            total_instance = substitute(total_formula.args[0], total_formula.var, target)
+            if total_instance.op != "exists":
+                continue
+            disjunction = substitute(total_instance.args[0], total_instance.var, witness)
+            if disjunction.op != "or":
+                continue
+            left, right = disjunction.args
+            if left != Pred(relation, [target, witness]) or right != goal_instance:
+                continue
+
+            for no_out_formula, no_out_line in list(context.items()):
+                if no_out_formula.op != "forall":
+                    continue
+                neg_left = substitute(no_out_formula.args[0], no_out_formula.var, witness)
+                if neg_left != Formula("not", (left,)):
+                    continue
+
+                exists_line = self.builder.add(total_instance, "∀E", [str(total_line)], indent)
+                witness_start = self.builder.add(disjunction, "AS", indent=indent + 1)
+
+                left_start = self.builder.add(left, "AS", indent=indent + 2)
+                neg_line = self.builder.add(neg_left, "∀E", [str(no_out_line)], indent + 2)
+                bottom = self.builder.add(BOTTOM, "~E", [str(left_start), str(neg_line)], indent + 2)
+                left_goal = self.builder.add(goal, "X", [str(bottom)], indent + 2)
+
+                right_start = self.builder.add(right, "AS", indent=indent + 2, separator_before=True)
+                right_goal = self.builder.add(goal, "∃I", [str(right_start)], indent + 2)
+
+                disj_done = self.builder.add(
+                    goal,
+                    "\\/E",
+                    [str(witness_start), f"{left_start}-{left_goal}", f"{right_start}-{right_goal}"],
+                    indent + 1,
+                )
+                return self.builder.add(goal, "∃E", [str(exists_line), f"{witness_start}-{disj_done}"], indent)
+        return None
 
     def try_unique_biconditional_to_conjunction(
         self,
@@ -775,6 +844,45 @@ class Solver:
             return self.builder.add(goal, "IP", [f"{assume_not_goal}-{final_bottom}"], indent)
         return None
 
+    def try_forall_neg_imp_to_forall_or(
+        self,
+        goal: Formula,
+        context: dict[Formula, int],
+        indent: int,
+    ) -> int | None:
+        if goal.args[0].op != "forall" or goal.args[1].op != "forall":
+            return None
+        premise_body = goal.args[0].args[0]
+        conclusion_body = goal.args[1].args[0]
+        if premise_body.op != "imp" or conclusion_body.op != "or":
+            return None
+
+        witness = fresh_constant(list(context) + [goal])
+        premise_instance = substitute(premise_body, goal.args[0].var, witness)
+        conclusion_instance = substitute(conclusion_body, goal.args[1].var, witness)
+        if premise_instance.op != "imp" or conclusion_instance.op != "or":
+            return None
+        neg_left, right = premise_instance.args
+        left, conclusion_right = conclusion_instance.args
+        if neg_left != Formula("not", (left,)) or right != conclusion_right:
+            return None
+
+        assume_premise = self.builder.add(goal.args[0], "AS", indent=indent + 1)
+        assume_not_disj = self.builder.add(Formula("not", (conclusion_instance,)), "AS", indent=indent + 2)
+
+        assume_left = self.builder.add(left, "AS", indent=indent + 3)
+        left_disj = self.builder.add(conclusion_instance, "\\/I", [str(assume_left)], indent + 3)
+        left_bottom = self.builder.add(BOTTOM, "~E", [str(left_disj), str(assume_not_disj)], indent + 3)
+        not_left = self.builder.add(neg_left, "~I", [f"{assume_left}-{left_bottom}"], indent + 2)
+
+        premise_line = self.builder.add(premise_instance, "∀E", [str(assume_premise)], indent + 2)
+        right_line = self.builder.add(right, "->E", [str(premise_line), str(not_left)], indent + 2)
+        right_disj = self.builder.add(conclusion_instance, "\\/I", [str(right_line)], indent + 2)
+        final_bottom = self.builder.add(BOTTOM, "~E", [str(right_disj), str(assume_not_disj)], indent + 2)
+        instance_line = self.builder.add(conclusion_instance, "IP", [f"{assume_not_disj}-{final_bottom}"], indent + 1)
+        forall_line = self.builder.add(goal.args[1], "∀I", [str(instance_line)], indent + 1)
+        return self.builder.add(goal, "->I", [f"{assume_premise}-{forall_line}"], indent)
+
     def try_exists_imp_from_imp_exists(
         self,
         goal: Formula,
@@ -940,6 +1048,28 @@ class Solver:
             return self.builder.add(goal, "~I", [f"{assume_forall}-{exists_elim}"], indent)
         return None
 
+    def try_from_not_exists_negation(
+        self,
+        goal: Formula,
+        context: dict[Formula, int],
+        indent: int,
+    ) -> int | None:
+        neg_goal = Formula("not", (goal,))
+        terms = constants_from_formulas(list(context) + [goal]) or ["a"]
+        for formula, line in list(context.items()):
+            if formula.op != "not" or formula.args[0].op != "exists":
+                continue
+            existential = formula.args[0]
+            for term in terms:
+                instance = substitute(existential.args[0], existential.var, term)
+                if instance != neg_goal:
+                    continue
+                assume_neg = self.builder.add(neg_goal, "AS", indent=indent + 1)
+                exists_line = self.builder.add(existential, "∃I", [str(assume_neg)], indent + 1)
+                bottom = self.builder.add(BOTTOM, "~E", [str(exists_line), str(line)], indent + 1)
+                return self.builder.add(goal, "IP", [f"{assume_neg}-{bottom}"], indent)
+        return None
+
     def try_elim(
         self,
         goal: Formula,
@@ -1005,6 +1135,22 @@ class Solver:
                             return self.builder.add(goal, "->E", [str(forall_elim), str(antecedent)], indent)
                         except ProofFailure:
                             self.builder.rewind(mark)
+                    if instance.op == "iff" and goal in instance.args:
+                        mark = self.builder.mark()
+                        try:
+                            forall_elim = self.builder.add(instance, "∀E", [str(line)], indent)
+                            other = instance.args[0] if goal == instance.args[1] else instance.args[1]
+                            other_line = self.prove(other, context, indent, depth - 1, trail)
+                            return self.builder.add(goal, "<->E", [str(forall_elim), str(other_line)], indent)
+                        except ProofFailure:
+                            self.builder.rewind(mark)
+                    if instance.op == "exists":
+                        mark = self.builder.mark()
+                        try:
+                            forall_elim = self.builder.add(instance, "∀E", [str(line)], indent)
+                            return self.exists_elim(goal, instance, forall_elim, context, indent, depth, trail)
+                        except ProofFailure:
+                            self.builder.rewind(mark)
 
             if formula.op == "exists":
                 existentials.append((formula, line))
@@ -1015,6 +1161,13 @@ class Solver:
                     return self.identity_elim(goal, formula, line, context, indent)
                 except ProofFailure:
                     self.builder.rewind(mark)
+
+        if goal.op == "pred":
+            mark = self.builder.mark()
+            try:
+                return self.predicate_substitution(goal, context, indent, depth, trail)
+            except ProofFailure:
+                self.builder.rewind(mark)
 
         if goal == BOTTOM:
             formulas = list(context)
@@ -1054,6 +1207,51 @@ class Solver:
 
         raise ProofFailure()
 
+    def predicate_substitution(
+        self,
+        goal: Formula,
+        context: dict[Formula, int],
+        indent: int,
+        depth: int,
+        trail: set[tuple[Formula, tuple[Formula, ...]]],
+    ) -> int:
+        if len(goal.terms) != 1:
+            raise ProofFailure()
+        goal_term = goal.terms[0]
+        bridge_terms = constants_from_formulas(list(context) + [goal])
+
+        for known, known_line in list(context.items()):
+            if known.op != "pred" or known.name != goal.name or len(known.terms) != 1:
+                continue
+            known_term = known.terms[0]
+            if known == goal:
+                return self.builder.add(goal, "R", [str(known_line)], indent)
+
+            for equality in (
+                Formula("eq", name="=", terms=(known_term, goal_term)),
+                Formula("eq", name="=", terms=(goal_term, known_term)),
+            ):
+                mark = self.builder.mark()
+                try:
+                    eq_line = self.prove(equality, context, indent, depth - 1, trail)
+                    return self.builder.add(goal, "=E", [str(eq_line), str(known_line)], indent)
+                except ProofFailure:
+                    self.builder.rewind(mark)
+
+            for bridge in bridge_terms:
+                if bridge in {known_term, goal_term}:
+                    continue
+                mark = self.builder.mark()
+                try:
+                    first_eq = self.prove(Formula("eq", name="=", terms=(known_term, bridge)), context, indent, depth - 1, trail)
+                    bridge_pred = replace_term(known, known_term, bridge)
+                    bridge_line = self.builder.add(bridge_pred, "=E", [str(first_eq), str(known_line)], indent)
+                    second_eq = self.prove(Formula("eq", name="=", terms=(goal_term, bridge)), context, indent, depth - 1, trail)
+                    return self.builder.add(goal, "=E", [str(second_eq), str(bridge_line)], indent)
+                except ProofFailure:
+                    self.builder.rewind(mark)
+        raise ProofFailure()
+
     def identity_elim(
         self,
         goal: Formula,
@@ -1088,11 +1286,19 @@ class Solver:
         start_left = self.builder.add(left, "AS", indent=indent + 1)
         left_context = dict(context)
         left_context[left] = start_left
-        end_left = self.prove(goal, left_context, indent + 1, depth - 1, trail)
+        try:
+            end_left = self.prove(goal, left_context, indent + 1, depth - 1, trail)
+        except ProofFailure:
+            bottom = self.prove(BOTTOM, left_context, indent + 1, depth - 1, trail)
+            end_left = self.builder.add(goal, "X", [str(bottom)], indent + 1)
         start_right = self.builder.add(right, "AS", indent=indent + 1, separator_before=True)
         right_context = dict(context)
         right_context[right] = start_right
-        end_right = self.prove(goal, right_context, indent + 1, depth - 1, trail)
+        try:
+            end_right = self.prove(goal, right_context, indent + 1, depth - 1, trail)
+        except ProofFailure:
+            bottom = self.prove(BOTTOM, right_context, indent + 1, depth - 1, trail)
+            end_right = self.builder.add(goal, "X", [str(bottom)], indent + 1)
         return self.builder.add(goal, "\\/E", [str(disj_line), f"{start_left}-{end_left}", f"{start_right}-{end_right}"], indent)
 
     def exists_elim(
